@@ -12,11 +12,19 @@ const PORT = Number(process.env.PORT || 3000);
 const DATA_DIR = path.resolve(process.env.DATA_DIR || './data');
 const MAX_FILE_SIZE = Number(process.env.MAX_FILE_SIZE || 5 * 1024 ** 3);
 const API_KEYS = (process.env.API_KEYS || '').split(',').map((s) => s.trim()).filter(Boolean);
+// Alamat Nimbus yang bisa dibuka browser (dipakai untuk membuat link sementara). Contoh: https://files.domain.com
+const PUBLIC_URL = (process.env.PUBLIC_URL || '').replace(/\/+$/, '');
 
 const FILES_DIR = path.join(DATA_DIR, 'files');
 const TMP_DIR = path.join(DATA_DIR, 'tmp');
 fs.mkdirSync(FILES_DIR, { recursive: true });
 fs.mkdirSync(TMP_DIR, { recursive: true });
+// Sisa upload yang terputus saat server mati
+for (const f of fs.readdirSync(TMP_DIR)) fs.rmSync(path.join(TMP_DIR, f), { force: true });
+// Kunci rahasia untuk menandatangani link sementara (dibuat otomatis, jangan dibagikan)
+const SECRET_FILE = path.join(DATA_DIR, 'secret.key');
+if (!fs.existsSync(SECRET_FILE)) fs.writeFileSync(SECRET_FILE, crypto.randomBytes(32).toString('hex'), { mode: 0o600 });
+const SIGN_SECRET = process.env.SIGNING_SECRET || fs.readFileSync(SECRET_FILE, 'utf8').trim();
 
 // ---------- Metadata (SQLite) ----------
 const db = new DatabaseSync(path.join(DATA_DIR, 'meta.db'));
@@ -56,6 +64,9 @@ db.exec(`
 `);
 if (!db.prepare("SELECT 1 FROM pragma_table_info('buckets') WHERE name = 'owner'").get()) {
   db.exec('ALTER TABLE buckets ADD COLUMN owner TEXT');
+}
+if (!db.prepare("SELECT 1 FROM pragma_table_info('buckets') WHERE name = 'is_public'").get()) {
+  db.exec('ALTER TABLE buckets ADD COLUMN is_public INTEGER NOT NULL DEFAULT 0');
 }
 if (!db.prepare('SELECT 1 FROM admin').get()) {
   const pw = process.env.ADMIN_PASSWORD || 'admin123';
@@ -187,10 +198,16 @@ function getKey(req) {
 // ---------- App ----------
 const app = express();
 app.disable('x-powered-by');
+if (process.env.TRUST_PROXY) app.set('trust proxy', Number(process.env.TRUST_PROXY)); // isi 1 jika di belakang Nginx/Caddy
 
 app.get('/health', (_req, res) => res.json({ ok: true }));
 // ----- Dashboard (file statis di ./public) dan login admin -----
 const attempts = new Map();
+setInterval(() => { // bersihkan sesi kedaluwarsa dan catatan percobaan login
+  const now = Date.now();
+  for (const [k, t] of sessions) if (t < now) sessions.delete(k);
+  for (const [k, a] of attempts) if (now - a.t > 15 * 60e3) attempts.delete(k);
+}, 10 * 60e3).unref();
 app.use('/admin/api', express.json());
 app.use(express.static(fileURLToPath(new URL('./public', import.meta.url))));
 
@@ -210,6 +227,40 @@ app.post('/admin/api/login', (req, res) => {
   res.cookie('sid', sid, { httpOnly: true, sameSite: 'strict', secure: req.secure, maxAge: 12 * 3600e3 });
   res.json({ ok: true });
 });
+
+// ----- Akses tanpa API key: link publik (bucket publik) dan link sementara (bertanda tangan) -----
+const RISKY_TYPE = /html|svg|xml|javascript/i;
+function sendObject(res, bucket, key, download, cache) {
+  const obj = q.getObject.get(bucket, key);
+  if (!obj) throw httpError(404, 'Object tidak ditemukan');
+  res.set({ 'Content-Type': obj.content_type, ETag: `"${obj.etag}"`, 'X-Content-Type-Options': 'nosniff' });
+  if (cache) res.set('Cache-Control', cache);
+  // File yang bisa menjalankan skrip tidak boleh aktif di origin yang sama dengan dashboard
+  if (RISKY_TYPE.test(obj.content_type)) res.set('Content-Security-Policy', 'sandbox');
+  if (download) {
+    res.set('Content-Disposition', `attachment; filename*=UTF-8''${encodeURIComponent(key.split('/').pop())}`);
+  }
+  res.sendFile(storage.pathFor(obj.id), (err) => {
+    if (err && !res.headersSent) res.status(404).json({ error: 'File fisik tidak ditemukan' });
+  });
+}
+
+const sign = (bucket, key, exp) =>
+  crypto.createHmac('sha256', SIGN_SECRET).update(`${bucket}\n${key}\n${exp}`).digest('hex');
+
+app.get('/p/:bucket/*', wrap(async (req, res) => {
+  const b = q.getBucket.get(req.params.bucket);
+  if (!b || !b.is_public) throw httpError(404, 'Object tidak ditemukan');
+  sendObject(res, b.name, getKey(req), req.query.download, 'public, max-age=3600');
+}));
+
+app.get('/s/:bucket/*', wrap(async (req, res) => {
+  const key = getKey(req);
+  const exp = Number(req.query.exp);
+  const ok = exp > Date.now() / 1000 && safeEqual(String(req.query.sig || ''), sign(req.params.bucket, key, exp));
+  if (!ok) throw httpError(403, 'Link tidak valid atau sudah kedaluwarsa');
+  sendObject(res, req.params.bucket, key, req.query.download, 'private, max-age=300');
+}));
 
 app.use(auth);
 
@@ -234,6 +285,12 @@ app.post('/admin/api/password', (req, res) => {
   if (!checkPass(String(current), row.pass_hash)) throw httpError(400, 'Password saat ini salah');
   if (String(pw).length < 8 || pw === 'admin123') throw httpError(400, 'Password baru minimal 8 karakter dan bukan admin123');
   db.prepare('UPDATE admin SET pass_hash = ?, is_default = 0').run(hashPass(String(pw)));
+  res.json({ ok: true });
+});
+
+app.post('/admin/api/buckets/:bucket/public', (req, res) => {
+  if (!q.getBucket.get(req.params.bucket)) throw httpError(404, 'Bucket tidak ditemukan');
+  db.prepare('UPDATE buckets SET is_public = ? WHERE name = ?').run(req.body?.public ? 1 : 0, req.params.bucket);
   res.json({ ok: true });
 });
 
@@ -279,7 +336,7 @@ app.get('/buckets', (req, res) => {
   const rows = req.who.type === 'app'
     ? db.prepare('SELECT * FROM buckets WHERE owner = ? ORDER BY name').all(req.who.id)
     : q.listBuckets.all();
-  res.json({ buckets: rows.map((b) => ({ name: b.name, owner: b.owner, createdAt: b.created_at })) });
+  res.json({ buckets: rows.map((b) => ({ name: b.name, owner: b.owner, public: !!b.is_public, createdAt: b.created_at })) });
 });
 
 app.put('/buckets/:bucket', (req, res) => {
@@ -326,6 +383,17 @@ app.get('/buckets/:bucket/objects', requireBucket, (req, res) => {
   res.json({ objects: items.map(fmt), truncated, nextAfter: truncated ? items[items.length - 1].key : null });
 });
 
+// Link sementara: POST /buckets/:bucket/sign  body {key, expires (detik, default 600, maks 7 hari)}
+app.post('/buckets/:bucket/sign', requireBucket, express.json(), (req, res) => {
+  const key = String(req.body?.key || '');
+  const ttl = Math.min(Math.max(parseInt(req.body?.expires, 10) || 600, 1), 7 * 86400);
+  if (!key || !q.getObject.get(req.params.bucket, key)) throw httpError(404, 'Object tidak ditemukan');
+  const exp = Math.floor(Date.now() / 1000) + ttl;
+  const base = PUBLIC_URL || `${req.protocol}://${req.get('host')}`;
+  const url = `${base}/s/${req.params.bucket}/${key.split('/').map(encodeURIComponent).join('/')}?exp=${exp}&sig=${sign(req.params.bucket, key, exp)}`;
+  res.json({ url, expiresAt: new Date(exp * 1000).toISOString() });
+});
+
 // Upload (stream langsung, tanpa buffer di memori)
 app.put('/buckets/:bucket/objects/*', requireBucket, wrap(async (req, res) => {
   const { bucket } = req.params;
@@ -350,19 +418,7 @@ app.put('/buckets/:bucket/objects/*', requireBucket, wrap(async (req, res) => {
 
 // Download / HEAD (mendukung Range). Tambah ?download=1 untuk memaksa unduh.
 app.get('/buckets/:bucket/objects/*', requireBucket, wrap(async (req, res) => {
-  const key = getKey(req);
-  const obj = q.getObject.get(req.params.bucket, key);
-  if (!obj) throw httpError(404, 'Object tidak ditemukan');
-
-  res.set('Content-Type', obj.content_type);
-  res.set('ETag', `"${obj.etag}"`);
-  if (req.query.download) {
-    const name = encodeURIComponent(key.split('/').pop());
-    res.set('Content-Disposition', `attachment; filename*=UTF-8''${name}`);
-  }
-  res.sendFile(storage.pathFor(obj.id), (err) => {
-    if (err && !res.headersSent) res.status(404).json({ error: 'File fisik tidak ditemukan' });
-  });
+  sendObject(res, req.params.bucket, getKey(req), req.query.download, 'private, no-cache');
 }));
 
 app.delete('/buckets/:bucket/objects/*', requireBucket, wrap(async (req, res) => {

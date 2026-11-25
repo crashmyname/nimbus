@@ -85,3 +85,10 @@ Nama bucket: `<app>-<tujuan>`, misalnya `toko-online-produk`, `toko-online-invoi
 Di dalam bucket, pakai prefix sebagai folder: `<jenis>/<tahun>/<bulan>/<id>.<ext>`, misalnya `produk/2026/11/sku-123.jpg`.
 Simpan `key` hasil upload di database aplikasi Anda supaya mudah dicari lagi.
 List per folder: `GET /buckets/:bucket/objects?prefix=produk/2026/&delimiter=/`.
+
+## Link sementara dan bucket publik
+
+- `POST /buckets/:bucket/sign` dengan body `{"key": "...", "expires": 600}` mengembalikan `url` yang bisa langsung dipasang di `<img>` atau `<a>` tanpa API key. Link berlaku sesuai `expires` (detik, maksimal 7 hari) lalu mati sendiri.
+- Bucket publik (diatur admin lewat tombol **Jadikan publik** di dashboard) bisa diakses tanpa key lewat `/p/<bucket>/<key>`.
+- Set `PUBLIC_URL` kalau alamat yang dibuka browser berbeda dengan alamat yang dipakai backend Anda.
+- Untuk dashboard lama: jalankan `node patch-dashboard.mjs public/index.html` sekali.
